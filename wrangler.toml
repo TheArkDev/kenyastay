@@ -21,7 +21,7 @@ MPESA_ENV = "mock"
 COMMISSION_RATE = "0.10"
 HOLD_MINUTES = "10"
 # Public URL of this Worker, used to build the M-Pesa callback URL.
-PUBLIC_API_URL = "https://pesawatch-api.thearkdevops.workers.dev"
+PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev"
 
 # Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
 #   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
