@@ -1,0 +1,28 @@
+name = "kenyastay-api"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+
+# Cloudflare D1 (SQLite) - main transactional database.
+# Create it with:  npx wrangler d1 create kenyastay   then paste the id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "kenyastay"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Cloudflare R2 - property photos. Create with:  npx wrangler r2 bucket create kenyastay-media
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "kenyastay-media"
+
+[vars]
+# "mock" simulates M-Pesa (auto-confirms after a few seconds). Use "sandbox" or "production" for real Daraja.
+MPESA_ENV = "mock"
+COMMISSION_RATE = "0.10"
+HOLD_MINUTES = "10"
+# Public URL of this Worker, used to build the M-Pesa callback URL.
+PUBLIC_API_URL = "http://localhost:8787"
+
+# Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
+#   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
+#   MPESA_SHORTCODE, MPESA_PASSKEY, MPESA_CALLBACK_TOKEN
