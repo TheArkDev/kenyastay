@@ -13,7 +13,7 @@ migrations_dir = "migrations"
 # Cloudflare R2 - property photos. Create with:  npx wrangler r2 bucket create kenyastay-media
 [[r2_buckets]]
 binding = "MEDIA"
-bucket_name = "kenyastay-media"
+bucket_name = "kenyastay"
 
 [vars]
 # "mock" simulates M-Pesa (auto-confirms after a few seconds). Use "sandbox" or "production" for real Daraja.
