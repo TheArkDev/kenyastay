@@ -7,7 +7,7 @@ compatibility_date = "2026-06-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "kenyastay"
-database_id = "a065dac1-7297-4386-be02-2fd73a426063"
+database_id = "f58f43ca-88b5-49fc-ad0e-a6956de50857"
 migrations_dir = "migrations"
 
 # Cloudflare R2 - property photos. Create with:  npx wrangler r2 bucket create kenyastay-media
@@ -21,7 +21,7 @@ MPESA_ENV = "mock"
 COMMISSION_RATE = "0.10"
 HOLD_MINUTES = "10"
 # Public URL of this Worker, used to build the M-Pesa callback URL.
-PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev"
+PUBLIC_API_URL = "https://kenyastay.themessage.workers.dev/"
 
 # Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
 #   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
