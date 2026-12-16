@@ -7,7 +7,7 @@ compatibility_date = "2026-06-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "kenyastay"
-database_id = "f58f43ca-88b5-49fc-ad0e-a6956de50857"
+database_id = "a065dac1-7297-4386-be02-2fd73a426063"
 migrations_dir = "migrations"
 
 # Cloudflare R2 - property photos. Create with:  npx wrangler r2 bucket create kenyastay-media
