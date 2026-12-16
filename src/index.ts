@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import type { Context } from 'hono';
 import {
   AppEnv,
   Env,
@@ -18,9 +17,23 @@ import {
   signJwt,
   todayNairobi,
   unitsFree,
-  verifyJwt,
 } from './lib';
 import { parseCallback, stkPush } from './mpesa';
+import {
+  OFFER_PERCENT_SQL,
+  RESERVATION_SELECT,
+  audit,
+  fail,
+  notify,
+  optionalUserId,
+  ownerIdOf,
+  propertyJson,
+  requireAuth,
+  reservationJson,
+} from './shared';
+import { business } from './business';
+import { admin } from './admin';
+import { social } from './social';
 
 const app = new Hono<AppEnv>();
 app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }));
@@ -28,82 +41,6 @@ app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type']
 const CANCEL_POLICY = 'Free cancellation up to 48 hours before check-in.';
 
 // ------------------------------------------------------------------ helpers
-type Ctx = Context<AppEnv>;
-const fail = (c: Ctx, status: number, message: string) => c.json({ error: message }, status as any);
-
-async function requireAuth(c: Ctx, next: () => Promise<void>) {
-  const header = c.req.header('Authorization') ?? '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  const payload = token ? await verifyJwt(token, c.env.JWT_SECRET) : null;
-  if (!payload) return fail(c, 401, 'Please sign in to continue.');
-  c.set('user', { id: payload.sub, role: payload.role });
-  await next();
-}
-
-async function optionalUserId(c: Ctx): Promise<string | null> {
-  const header = c.req.header('Authorization') ?? '';
-  if (!header.startsWith('Bearer ')) return null;
-  const payload = await verifyJwt(header.slice(7), c.env.JWT_SECRET);
-  return payload ? (payload.sub as string) : null;
-}
-
-function propertyJson(p: any) {
-  return {
-    id: p.id,
-    name: p.name,
-    category: p.category,
-    county: p.county,
-    town: p.town,
-    address: p.address,
-    lat: p.lat,
-    lng: p.lng,
-    description: p.description,
-    amenities: parseJson<string[]>(p.amenities, []),
-    policies: p.policies,
-    image_url: p.image_url,
-    images: parseJson<string[]>(p.images, []),
-    verified: !!p.verified,
-    featured: !!p.featured,
-    rating_avg: Math.round((p.rating_avg ?? 0) * 10) / 10,
-    rating_count: p.rating_count ?? 0,
-    min_price: p.min_price ?? null,
-  };
-}
-
-function reservationJson(r: any) {
-  return {
-    id: r.id,
-    reference: r.reference,
-    status: r.status,
-    check_in: r.check_in,
-    check_out: r.check_out,
-    nights: r.nights,
-    rooms: r.rooms,
-    guests: r.guests,
-    total: r.total,
-    guest_name: r.guest_name,
-    guest_phone: r.guest_phone,
-    special_requests: r.special_requests,
-    hold_expires_at: r.status === 'awaiting_payment' ? r.hold_expires_at : null,
-    property: { id: r.property_id, name: r.property_name, town: r.property_town, county: r.property_county, image_url: r.property_image },
-    room_type: { id: r.room_type_id, name: r.room_type_name },
-    payment_status: r.payment_status ?? null,
-    mpesa_receipt: r.mpesa_receipt ?? null,
-    reviewed: !!r.reviewed,
-    created_at: r.created_at,
-  };
-}
-
-const RESERVATION_SELECT = `
-  SELECT r.*, p.name AS property_name, p.town AS property_town, p.county AS property_county, p.image_url AS property_image,
-         rt.name AS room_type_name,
-         (SELECT status FROM payments WHERE reservation_id = r.id ORDER BY created_at DESC LIMIT 1) AS payment_status,
-         (SELECT mpesa_receipt FROM payments WHERE reservation_id = r.id AND status = 'success' LIMIT 1) AS mpesa_receipt,
-         EXISTS(SELECT 1 FROM reviews v WHERE v.reservation_id = r.id) AS reviewed
-  FROM reservations r
-  JOIN properties p ON p.id = r.property_id
-  JOIN room_types rt ON rt.id = r.room_type_id`;
-
 async function loadReservation(env: Env, id: string, userId: string) {
   const row = await env.DB.prepare(`${RESERVATION_SELECT} WHERE r.id = ? AND r.user_id = ?`).bind(id, userId).first<any>();
   if (!row) return null;
@@ -118,6 +55,18 @@ async function loadReservation(env: Env, id: string, userId: string) {
     }
   }
   return row;
+}
+
+/** Best active offer whose validity window contains the check-in date. */
+async function offerFor(db: D1Database, propertyId: string, checkIn: string) {
+  return db
+    .prepare(
+      `SELECT id, title, discount_percent FROM offers
+       WHERE property_id = ? AND active = 1 AND valid_from <= ? AND valid_to >= ?
+       ORDER BY discount_percent DESC LIMIT 1`,
+    )
+    .bind(propertyId, checkIn, checkIn)
+    .first<{ id: string; title: string; discount_percent: number }>();
 }
 
 // ------------------------------------------------------------------ health
@@ -205,7 +154,8 @@ app.get('/properties', async (c) => {
   }[q.sort ?? ''] ?? 'p.featured DESC, p.rating_avg DESC, p.rating_count DESC';
 
   const { results } = await c.env.DB.prepare(
-    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price
+    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price,
+            ${OFFER_PERCENT_SQL} AS offer_percent
      FROM properties p WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT 60`,
   ).bind(...args).all<any>();
 
@@ -235,7 +185,9 @@ app.get('/properties', async (c) => {
 app.get('/properties/:id', async (c) => {
   const id = c.req.param('id');
   const p = await c.env.DB.prepare(
-    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price FROM properties p WHERE p.id = ? AND p.status = 'active'`,
+    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price,
+            ${OFFER_PERCENT_SQL} AS offer_percent
+     FROM properties p WHERE p.id = ? AND p.status = 'active'`,
   ).bind(id).first<any>();
   if (!p) return fail(c, 404, 'Property not found.');
 
@@ -244,9 +196,11 @@ app.get('/properties/:id', async (c) => {
   const hasDates = !!(ci && co && isValidDate(ci) && isValidDate(co) && co > ci);
   const overlaps = hasDates ? await overlapsFor(c.env.DB, rts.map((r) => r.id), ci!, co!) : new Map();
 
+  const offer = hasDates ? await offerFor(c.env.DB, id, ci!) : null;
   const rooms = rts.map((rt) => {
     const free = hasDates ? unitsFree(rt.units, overlaps.get(rt.id) ?? [], ci!, co!) : rt.units;
     const quote = hasDates ? priceForStay(rt, ci!, co!) : null;
+    const discount = quote && offer ? Math.round((quote.total * offer.discount_percent) / 100) : 0;
     return {
       id: rt.id,
       name: rt.name,
@@ -257,13 +211,19 @@ app.get('/properties/:id', async (c) => {
       amenities: parseJson<string[]>(rt.amenities, []),
       image_url: rt.image_url,
       available: free,
-      stay_total: quote?.total ?? null,
+      stay_total: quote ? quote.total - discount : null,
+      original_total: quote && discount > 0 ? quote.total : null,
       nights: hasDates ? nightsBetween(ci!, co!) : null,
     };
   });
 
+  const { results: offers } = await c.env.DB.prepare(
+    `SELECT id, title, description, discount_percent, valid_from, valid_to FROM offers
+     WHERE property_id = ? AND active = 1 AND valid_to >= date('now','+3 hours') ORDER BY discount_percent DESC`,
+  ).bind(id).all<any>();
+
   const { results: reviews } = await c.env.DB.prepare(
-    `SELECT v.rating, v.comment, v.created_at, u.full_name FROM reviews v JOIN users u ON u.id = v.user_id
+    `SELECT v.rating, v.comment, v.created_at, v.reply, v.reply_at, u.full_name FROM reviews v JOIN users u ON u.id = v.user_id
      WHERE v.property_id = ? ORDER BY v.created_at DESC LIMIT 10`,
   ).bind(id).all<any>();
 
@@ -281,7 +241,10 @@ app.get('/properties/:id', async (c) => {
       comment: r.comment,
       created_at: r.created_at,
       author: String(r.full_name).split(' ')[0], // first name only
+      reply: r.reply ?? null,
     })),
+    offers,
+    applied_offer: offer ? { id: offer.id, title: offer.title, discount_percent: offer.discount_percent } : null,
     is_favorite: !!fav,
   });
 });
@@ -289,7 +252,8 @@ app.get('/properties/:id', async (c) => {
 // ------------------------------------------------------------------ favorites
 app.get('/favorites', requireAuth, async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price
+    `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price,
+            ${OFFER_PERCENT_SQL} AS offer_percent
      FROM favorites f JOIN properties p ON p.id = f.property_id
      WHERE f.user_id = ? AND p.status = 'active' ORDER BY f.created_at DESC`,
   ).bind(c.get('user').id).all();
@@ -340,8 +304,11 @@ app.post('/reservations', requireAuth, async (c) => {
   ).bind(user.id, now).first<{ n: number }>();
   if ((activeHolds?.n ?? 0) >= 3) return fail(c, 429, 'You have several unpaid bookings. Complete or cancel them first.');
 
-  const { total: perRoomTotal } = priceForStay(rt, ci, co);
-  const total = perRoomTotal * rooms;
+  const { total: perRoomGross } = priceForStay(rt, ci, co);
+  const offer = await offerFor(c.env.DB, rt.property_id, ci);
+  const discountPerRoom = offer ? Math.round((perRoomGross * offer.discount_percent) / 100) : 0;
+  const total = (perRoomGross - discountPerRoom) * rooms;
+  const discountTotal = discountPerRoom * rooms;
   const rate = Number(c.env.COMMISSION_RATE) || 0.1;
   const commission = Math.round(total * rate);
   const holdMs = (Number(c.env.HOLD_MINUTES) || 10) * 60_000;
@@ -351,8 +318,9 @@ app.post('/reservations', requireAuth, async (c) => {
   // SQLite serialises writes, so two buyers can never both pass this check for the last room.
   const res = await c.env.DB.prepare(
     `INSERT INTO reservations (id, reference, user_id, property_id, room_type_id, check_in, check_out, nights, rooms, guests,
-       total, commission_rate, commission_amount, status, hold_expires_at, guest_name, guest_phone, special_requests, created_at)
-     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'awaiting_payment',?14,?15,?16,?17,?18
+       total, commission_rate, commission_amount, status, hold_expires_at, guest_name, guest_phone, special_requests, created_at,
+       offer_id, discount_amount)
+     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'awaiting_payment',?14,?15,?16,?17,?18,?19,?20
      WHERE NOT EXISTS (
        WITH RECURSIVE nights(d) AS (
          SELECT ?6 UNION ALL SELECT date(d, '+1 day') FROM nights WHERE date(d, '+1 day') < ?7
@@ -365,7 +333,7 @@ app.post('/reservations', requireAuth, async (c) => {
        ) + ?9 > (SELECT units FROM room_types WHERE id = ?5)
      )`,
   ).bind(id, newReference(), user.id, rt.property_id, rt.id, ci, co, nights, rooms, guests, total, rate, commission,
-    now + holdMs, guestName, guestPhone, requests, now).run();
+    now + holdMs, guestName, guestPhone, requests, now, offer?.id ?? null, discountTotal).run();
 
   if (!res.meta.changes) return fail(c, 409, 'Sorry, those rooms were just taken. Please choose other dates or a different room.');
 
@@ -455,6 +423,11 @@ app.post('/reservations/:id/cancel', requireAuth, async (c) => {
   await c.env.DB.prepare(`UPDATE reservations SET status=?, cancelled_at=? WHERE id=? AND status='confirmed'`).bind(next, now, r.id).run();
   await c.env.DB.prepare(`INSERT INTO audit_logs (actor_id, action, entity, entity_id, detail, created_at) VALUES (?,?,?,?,?,?)`)
     .bind(user.id, 'reservation.cancel', 'reservation', r.id, JSON.stringify({ refundEligible }), now).run();
+  const owner = await ownerIdOf(c.env.DB, r.property_id);
+  if (owner) {
+    await notify(c.env.DB, owner, 'booking_cancelled', 'Booking cancelled',
+      `${r.guest_name} cancelled ${r.reference} (${r.check_in} to ${r.check_out}).`, { reservation_id: r.id });
+  }
   return c.json({
     status: next,
     refund_eligible: refundEligible,
@@ -481,6 +454,11 @@ app.post('/reservations/:id/review', requireAuth, async (c) => {
          rating_count = (SELECT COUNT(*) FROM reviews WHERE property_id = ?1) WHERE id = ?1`,
     ).bind(r.property_id),
   ]);
+  const owner = await ownerIdOf(c.env.DB, r.property_id);
+  if (owner) {
+    await notify(c.env.DB, owner, 'review', 'New guest review',
+      `${rating} star${rating === 1 ? '' : 's'} for ${r.property_name}.`, { property_id: r.property_id });
+  }
   return c.json({ ok: true }, 201);
 });
 
@@ -529,6 +507,22 @@ async function applyPaymentResult(env: Env, cb: ReturnType<typeof parseCallback>
     env.DB.prepare(`INSERT INTO audit_logs (actor_id, action, entity, entity_id, detail, created_at) VALUES (NULL,'payment.success','payment',?,?,?)`)
       .bind(payment.id, JSON.stringify({ reservationStatus, receipt: cb.receipt }), now),
   ]);
+
+  // Tell the people involved (best-effort; failures never undo the payment).
+  if (reservationStatus !== r.status) {
+    const prop = await env.DB.prepare('SELECT name, owner_id FROM properties WHERE id = ?').bind(r.property_id).first<{ name: string; owner_id: string | null }>();
+    if (reservationStatus === 'confirmed') {
+      await notify(env.DB, r.user_id, 'booking_confirmed', 'Booking confirmed',
+        `Your stay at ${prop?.name ?? 'the property'} is confirmed. Reference ${r.reference}.`, { reservation_id: r.id });
+      if (prop?.owner_id) {
+        await notify(env.DB, prop.owner_id, 'new_booking', 'New booking',
+          `${r.guest_name} booked ${r.check_in} to ${r.check_out} (${r.reference}).`, { reservation_id: r.id });
+      }
+    } else if (reservationStatus === 'refund_pending') {
+      await notify(env.DB, r.user_id, 'refund_pending', 'Refund on its way',
+        `We could not hold your room for ${r.reference}, so your payment will be refunded to your M-Pesa number.`, { reservation_id: r.id });
+    }
+  }
 }
 
 app.post('/mpesa/callback', async (c) => {
@@ -572,6 +566,11 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
     .bind(JSON.stringify(images), url, p.id).run();
   return c.json({ url }, 201);
 });
+
+// ------------------------------------------------------------------ sub-apps
+app.route('/business', business);
+app.route('/admin', admin);
+app.route('/', social);
 
 app.notFound((c) => fail(c, 404, 'Not found.'));
 app.onError((err, c) => {
