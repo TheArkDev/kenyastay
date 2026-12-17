@@ -34,10 +34,27 @@ import {
 import { business } from './business';
 import { admin } from './admin';
 import { social } from './social';
-import { cleanupStaleLocks, layoutPublic, lockUnitStatements, releaseUnits, takenUnits } from './layout';
+import { cleanupStaleLocks, layoutPublic, looksLikeImage, lockUnitStatements, releaseUnits, takenUnits } from './layout';
 
 const app = new Hono<AppEnv>();
 app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }));
+
+// Photo links are stored with whatever PUBLIC_API_URL was set to at upload time (often localhost in dev).
+// Rewrite them to the address this request actually came in on, so phones can always load them.
+app.use('*', async (c, next) => {
+  await next();
+  const type = c.res.headers.get('Content-Type') ?? '';
+  if (!type.includes('application/json')) return;
+  const text = await c.res.text();
+  if (!text.includes('/media/')) {
+    c.res = new Response(text, { status: c.res.status, headers: c.res.headers });
+    return;
+  }
+  const origin = new URL(c.req.url).origin;
+  const headers = new Headers(c.res.headers);
+  headers.delete('Content-Length');
+  c.res = new Response(text.replace(/https?:\/\/[^"\s\\]*?\/media\//g, `${origin}/media/`), { status: c.res.status, headers });
+});
 
 const CANCEL_POLICY = 'Free cancellation up to 48 hours before check-in.';
 
@@ -205,6 +222,12 @@ app.get('/properties/:id', async (c) => {
     `SELECT DISTINCT room_type_id FROM units WHERE property_id = ? AND kind = 'unit' AND active = 1`,
   ).bind(id).all<{ room_type_id: string }>();
   const plannedIds = new Set(planned.map((r) => r.room_type_id));
+  const { results: floorRows } = await c.env.DB.prepare(
+    `SELECT u.room_type_id, f.name AS floor_name, f.sort, COUNT(*) AS n
+     FROM units u JOIN floors f ON f.id = u.floor_id
+     WHERE u.property_id = ? AND u.kind = 'unit' AND u.active = 1
+     GROUP BY u.room_type_id, f.id ORDER BY f.sort`,
+  ).bind(id).all<{ room_type_id: string; floor_name: string; n: number }>();
   const rooms = rts.map((rt) => {
     const free = hasDates ? unitsFree(rt.units, overlaps.get(rt.id) ?? [], ci!, co!) : rt.units;
     const quote = hasDates ? priceForStay(rt, ci!, co!) : null;
@@ -218,6 +241,10 @@ app.get('/properties/:id', async (c) => {
       weekend_price: rt.weekend_price,
       amenities: parseJson<string[]>(rt.amenities, []),
       image_url: rt.image_url,
+      images: parseJson<string[]>(rt.images, []),
+      price_max: Math.max(rt.base_price, rt.weekend_price ?? 0),
+      floors: floorRows.filter((f) => f.room_type_id === rt.id).map((f) => ({ name: f.floor_name, rooms: f.n })),
+      units_total: rt.units,
       available: free,
       has_plan: plannedIds.has(rt.id),
       stay_total: quote ? quote.total - discount : null,
@@ -618,6 +645,7 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) return fail(c, 415, 'Upload a JPEG, PNG or WebP image.');
   const data = await c.req.arrayBuffer();
   if (data.byteLength > 5 * 1024 * 1024) return fail(c, 413, 'Images must be under 5 MB.');
+  if (!looksLikeImage(data, type)) return fail(c, 415, 'That file is not a valid image.');
 
   const key = `properties/${p.id}/${newId()}`;
   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });

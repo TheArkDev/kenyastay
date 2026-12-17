@@ -82,6 +82,7 @@ const roomJson = (r: any) => ({
   units: r.units,
   base_price: r.base_price,
   weekend_price: r.weekend_price,
+  images: parseJson<string[]>(r.images, []),
 });
 
 // --------------------------------------------------------------- properties

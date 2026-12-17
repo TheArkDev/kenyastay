@@ -1,9 +1,18 @@
 // Room plans: owners draw floors and rooms on a grid; guests pick the exact room they want.
 import { Hono } from 'hono';
-import { AppEnv, Env, addDays, newId, stayDates, todayNairobi } from './lib';
+import { AppEnv, newId, parseJson, todayNairobi } from './lib';
 import { Ctx, audit, fail } from './shared';
 
 const ACTIVE_RES = `(r.status IN ('confirmed','checked_in') OR (r.status = 'awaiting_payment' AND r.hold_expires_at > ?))`;
+
+/** True when the bytes really look like the image type the client claimed. */
+export function looksLikeImage(buf: ArrayBuffer, type: string): boolean {
+  const b = new Uint8Array(buf.slice(0, 12));
+  if (type === 'image/jpeg') return b[0] === 0xff && b[1] === 0xd8;
+  if (type === 'image/png') return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+  if (type === 'image/webp') return b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45;
+  return false;
+}
 
 function chunk<T>(a: T[], n: number): T[][] {
   const out: T[][] = [];
@@ -68,6 +77,8 @@ export async function loadLayout(db: D1Database, propertyId: string, dates?: { c
       w: u.gw,
       h: u.gh,
       room_type_id: u.room_type_id,
+      description: u.description ?? null,
+      images: parseJson<string[]>(u.images, []),
       ...(u.kind === 'unit' && dates ? { status: taken.has(u.id) ? 'taken' : 'free' } : {}),
     })),
   }));
@@ -101,7 +112,7 @@ bizLayout.get('/properties/:id/layout', async (c) => {
   return c.json({ floors: await loadLayout(c.env.DB, p.id), room_types: rts });
 });
 
-type CellIn = { id?: string; kind: 'unit' | 'mark'; label: string; col: number; row: number; w: number; h: number; room_type_id: string | null };
+type CellIn = { description: string | null; id?: string; kind: 'unit' | 'mark'; label: string; col: number; row: number; w: number; h: number; room_type_id: string | null };
 type FloorIn = { id?: string; name: string; cols: number; rows: number; cells: CellIn[] };
 
 bizLayout.put('/properties/:id/layout', async (c) => {
@@ -157,7 +168,8 @@ bizLayout.put('/properties/:id/layout', async (c) => {
         if (seenUnitIds.has(x.id)) return fail(c, 400, 'Duplicate room in the plan.');
         seenUnitIds.add(x.id);
       }
-      cells.push({ id: x.id, kind, label, col, row, w, h, room_type_id: rt });
+      const description = x?.description ? String(x.description).trim().slice(0, 300) || null : null;
+      cells.push({ id: x.id, kind, label, col, row, w, h, room_type_id: rt, description });
       total++;
     }
     floors.push({ id: f.id, name, cols, rows, cells });
@@ -207,15 +219,16 @@ bizLayout.put('/properties/:id/layout', async (c) => {
       ).bind(f.id, p.id, f.name, i, f.cols, f.rows),
     );
     for (const x of f.cells) {
-      unitRows.push([x.id ?? newId(), p.id, f.id, x.room_type_id, x.kind, x.label, x.col, x.row, x.w, x.h]);
+      unitRows.push([x.id ?? newId(), p.id, f.id, x.room_type_id, x.kind, x.label, x.col, x.row, x.w, x.h, x.description]);
     }
   });
   for (const part of chunk(unitRows, 8)) {
     stmts.push(
       db.prepare(
-        `INSERT INTO units (id, property_id, floor_id, room_type_id, kind, label, gx, gy, gw, gh) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',')}
+        `INSERT INTO units (id, property_id, floor_id, room_type_id, kind, label, gx, gy, gw, gh, description) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?,?)').join(',')}
          ON CONFLICT(id) DO UPDATE SET floor_id = excluded.floor_id, room_type_id = excluded.room_type_id, kind = excluded.kind,
-           label = excluded.label, gx = excluded.gx, gy = excluded.gy, gw = excluded.gw, gh = excluded.gh`,
+           label = excluded.label, gx = excluded.gx, gy = excluded.gy, gw = excluded.gw, gh = excluded.gh,
+           description = excluded.description`,
       ).bind(...part.flat()),
     );
   }
@@ -241,6 +254,7 @@ bizLayout.put('/floors/:id/plan', async (c) => {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) return fail(c, 415, 'Upload a JPEG, PNG or WebP image.');
   const data = await c.req.arrayBuffer();
   if (data.byteLength > 5 * 1024 * 1024) return fail(c, 413, 'Images must be under 5 MB.');
+  if (!looksLikeImage(data, type)) return fail(c, 415, 'That file is not a valid image.');
   const key = `properties/${f.property_id}/plans/${newId()}`;
   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
   const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
@@ -261,4 +275,57 @@ bizLayout.delete('/floors/:id/plan', async (c) => {
     if (old.startsWith(`properties/${f.property_id}/plans/`)) await c.env.MEDIA.delete(old);
   }
   return c.json({ ok: true });
+});
+
+// --------------------------------------------------- photos of rooms and room types
+const MAX_PHOTOS = 8;
+
+async function addPhoto(c: Ctx, table: 'units' | 'room_types', row: any) {
+  const type = c.req.header('Content-Type') ?? '';
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) return fail(c, 415, 'Upload a JPEG, PNG or WebP image.');
+  const images = parseJson<string[]>(row.images, []);
+  if (images.length >= MAX_PHOTOS) return fail(c, 409, `You can add up to ${MAX_PHOTOS} photos.`);
+  const data = await c.req.arrayBuffer();
+  if (data.byteLength > 5 * 1024 * 1024) return fail(c, 413, 'Images must be under 5 MB.');
+  if (!looksLikeImage(data, type)) return fail(c, 415, 'That file is not a valid image.');
+  const key = `properties/${row.property_id}/rooms/${newId()}`;
+  await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
+  const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
+  const next = [...images, url];
+  await c.env.DB.prepare(`UPDATE ${table} SET images = ? WHERE id = ?`).bind(JSON.stringify(next), row.id).run();
+  return c.json({ url, images: next }, 201);
+}
+
+async function removePhoto(c: Ctx, table: 'units' | 'room_types', row: any) {
+  const b = (await c.req.json().catch(() => null)) as any;
+  const url = String(b?.url ?? '');
+  const images = parseJson<string[]>(row.images, []);
+  if (!images.includes(url)) return fail(c, 404, 'Photo not found.');
+  const next = images.filter((u) => u !== url);
+  await c.env.DB.prepare(`UPDATE ${table} SET images = ? WHERE id = ?`).bind(JSON.stringify(next), row.id).run();
+  const key = url.includes('/media/') ? decodeURIComponent(url.split('/media/')[1]) : '';
+  if (key.startsWith(`properties/${row.property_id}/rooms/`)) await c.env.MEDIA.delete(key);
+  return c.json({ images: next });
+}
+
+async function ownedRow(c: Ctx, table: 'units' | 'room_types') {
+  const row = await c.env.DB.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(c.req.param('id')).first<any>();
+  return row && (await ownedProperty(c, row.property_id)) ? row : null;
+}
+
+bizLayout.put('/units/:id/images', async (c) => {
+  const row = await ownedRow(c, 'units');
+  return row ? addPhoto(c, 'units', row) : fail(c, 404, 'Room not found.');
+});
+bizLayout.delete('/units/:id/images', async (c) => {
+  const row = await ownedRow(c, 'units');
+  return row ? removePhoto(c, 'units', row) : fail(c, 404, 'Room not found.');
+});
+bizLayout.put('/rooms/:id/images', async (c) => {
+  const row = await ownedRow(c, 'room_types');
+  return row ? addPhoto(c, 'room_types', row) : fail(c, 404, 'Room type not found.');
+});
+bizLayout.delete('/rooms/:id/images', async (c) => {
+  const row = await ownedRow(c, 'room_types');
+  return row ? removePhoto(c, 'room_types', row) : fail(c, 404, 'Room type not found.');
 });
