@@ -243,7 +243,7 @@ bizLayout.put('/floors/:id/plan', async (c) => {
   if (data.byteLength > 5 * 1024 * 1024) return fail(c, 413, 'Images must be under 5 MB.');
   const key = `properties/${f.property_id}/plans/${newId()}`;
   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
-  const url = `${c.env.PUBLIC_API_URL}/media/${key}`;
+  const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
   await c.env.DB.prepare('UPDATE floors SET plan_url = ? WHERE id = ?').bind(url, f.id).run();
   if (f.plan_url && String(f.plan_url).includes('/media/')) {
     const old = decodeURIComponent(String(f.plan_url).split('/media/')[1]);
