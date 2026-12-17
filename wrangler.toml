@@ -1,28 +1,98 @@
-name = "kenyastay"
-main = "src/index.ts"
-compatibility_date = "2026-06-01"
-
-# Cloudflare D1 (SQLite) - main transactional database.
-# Create it with:  npx wrangler d1 create kenyastay   then paste the id below.
-[[d1_databases]]
-binding = "DB"
-database_name = "kenyastay"
-database_id = "a065dac1-7297-4386-be02-2fd73a426063"
-migrations_dir = "migrations"
-
-# Cloudflare R2 - property photos. Create with:  npx wrangler r2 bucket create kenyastay-media
-[[r2_buckets]]
-binding = "MEDIA"
-bucket_name = "kenyastay"
-
-[vars]
-# "mock" simulates M-Pesa (auto-confirms after a few seconds). Use "sandbox" or "production" for real Daraja.
-MPESA_ENV = "mock"
-COMMISSION_RATE = "0.10"
-HOLD_MINUTES = "10"
-# Public URL of this Worker, used to build the M-Pesa callback URL.
-PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev/"
-
-# Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
-#   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
-#   MPESA_SHORTCODE, MPESA_PASSKEY, MPESA_CALLBACK_TOKEN
+--- orig_b/kenyastay-main/wrangler.toml	2026-12-17 05:56:57.000000000 +0000
++++ kenyastay-main/wrangler.toml	2026-12-17 06:34:13.277163874 +0000
+@@ -21,7 +21,7 @@
+ COMMISSION_RATE = "0.10"
+ HOLD_MINUTES = "10"
+ # Public URL of this Worker, used to build the M-Pesa callback URL.
+-PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev/"
++PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev"
+ 
+ # Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
+ #   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
+--- orig_b/kenyastay-main/src/index.ts	2026-12-17 05:56:57.000000000 +0000
++++ kenyastay-main/src/index.ts	2026-12-17 06:34:13.279264727 +0000
+@@ -600,7 +600,7 @@
+ 
+ // ------------------------------------------------------------------ media (R2)
+ app.get('/media/*', async (c) => {
+-  const key = decodeURIComponent(c.req.path.replace(/^\/media\//, ''));
++  const key = decodeURIComponent(c.req.path.replace(/^\/+media\//, ''));
+   const obj = await c.env.MEDIA.get(key);
+   if (!obj) return fail(c, 404, 'Not found.');
+   const headers = new Headers();
+@@ -621,7 +621,7 @@
+ 
+   const key = `properties/${p.id}/${newId()}`;
+   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
+-  const url = `${c.env.PUBLIC_API_URL}/media/${key}`;
++  const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
+   const images = [...parseJson<string[]>(p.images, []), url];
+   await c.env.DB.prepare('UPDATE properties SET images = ?, image_url = COALESCE(image_url, ?) WHERE id = ?')
+     .bind(JSON.stringify(images), url, p.id).run();
+--- orig_b/kenyastay-main/src/layout.ts	2026-12-17 05:56:57.000000000 +0000
++++ kenyastay-main/src/layout.ts	2026-12-17 06:34:13.277340480 +0000
+@@ -243,7 +243,7 @@
+   if (data.byteLength > 5 * 1024 * 1024) return fail(c, 413, 'Images must be under 5 MB.');
+   const key = `properties/${f.property_id}/plans/${newId()}`;
+   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
+-  const url = `${c.env.PUBLIC_API_URL}/media/${key}`;
++  const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
+   await c.env.DB.prepare('UPDATE floors SET plan_url = ? WHERE id = ?').bind(url, f.id).run();
+   if (f.plan_url && String(f.plan_url).includes('/media/')) {
+     const old = decodeURIComponent(String(f.plan_url).split('/media/')[1]);
+--- orig_b/kenyastay-main/src/mpesa.ts	2026-12-17 05:56:57.000000000 +0000
++++ kenyastay-main/src/mpesa.ts	2026-12-17 06:34:13.277394341 +0000
+@@ -38,7 +38,7 @@
+   const ts = timestamp();
+   const shortcode = env.MPESA_SHORTCODE!;
+   const password = btoa(`${shortcode}${env.MPESA_PASSKEY}${ts}`);
+-  const callback = `${env.PUBLIC_API_URL}/mpesa/callback?token=${encodeURIComponent(env.MPESA_CALLBACK_TOKEN ?? '')}`;
++  const callback = `${env.PUBLIC_API_URL.replace(/\/+$/, '')}/mpesa/callback?token=${encodeURIComponent(env.MPESA_CALLBACK_TOKEN ?? '')}`;
+ 
+   const res = await fetch(`${base}/mpesa/stkpush/v1/processrequest`, {
+     method: 'POST',
+--- orig_a/lib/core/models.dart	2026-12-17 06:32:12.000000000 +0000
++++ app/lib/core/models.dart	2026-12-17 06:34:13.279392104 +0000
+@@ -3,6 +3,10 @@
+ int _int(dynamic v, [int fallback = 0]) => v is num ? v.toInt() : fallback;
+ int? _intOrNull(dynamic v) => v is num ? v.toInt() : null;
+ double _double(dynamic v) => v is num ? v.toDouble() : 0;
++/// Repairs media URLs saved with a doubled slash ("...//media/...").
++String? fixMediaUrl(String? u) =>
++    u?.replaceFirst(RegExp(r'(?<=[a-z0-9])//media/'), '/media/');
++
+ List<String> _strings(dynamic v) =>
+     v is List ? v.map((e) => e.toString()).toList() : <String>[];
+ 
+@@ -97,11 +101,11 @@
+         address: j['address'] as String?,
+         description: j['description'] as String?,
+         policies: j['policies'] as String?,
+-        imageUrl: j['image_url'] as String?,
++        imageUrl: fixMediaUrl(j['image_url'] as String?),
+         lat: (j['lat'] as num?)?.toDouble(),
+         lng: (j['lng'] as num?)?.toDouble(),
+         amenities: _strings(j['amenities']),
+-        images: _strings(j['images']),
++        images: _strings(j['images']).map((u) => fixMediaUrl(u)!).toList(),
+         verified: j['verified'] == true,
+         featured: j['featured'] == true,
+         ratingAvg: _double(j['rating_avg']),
+@@ -343,7 +347,7 @@
+       propertyName: (p['name'] as String?) ?? '',
+       propertyTown: (p['town'] as String?) ?? '',
+       propertyCounty: (p['county'] as String?) ?? '',
+-      propertyImage: p['image_url'] as String?,
++      propertyImage: fixMediaUrl(p['image_url'] as String?),
+       roomTypeId: (rt['id'] as String?) ?? '',
+       roomTypeName: (rt['name'] as String?) ?? '',
+       paymentStatus: j['payment_status'] as String?,
+@@ -573,7 +577,7 @@
+         name: (j['name'] as String?) ?? 'Floor',
+         cols: _int(j['cols'], 6),
+         rows: _int(j['rows'], 6),
+-        planUrl: j['plan_url'] as String?,
++        planUrl: fixMediaUrl(j['plan_url'] as String?),
+         cells: ((j['cells'] as List?) ?? const [])
+             .map((e) => PlanCell.fromJson((e as Map).cast<String, dynamic>()))
+             .toList(),
