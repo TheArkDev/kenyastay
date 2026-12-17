@@ -38,7 +38,7 @@ export async function stkPush(
   const ts = timestamp();
   const shortcode = env.MPESA_SHORTCODE!;
   const password = btoa(`${shortcode}${env.MPESA_PASSKEY}${ts}`);
-  const callback = `${env.PUBLIC_API_URL}/mpesa/callback?token=${encodeURIComponent(env.MPESA_CALLBACK_TOKEN ?? '')}`;
+  const callback = `${env.PUBLIC_API_URL.replace(/\/+$/, '')}/mpesa/callback?token=${encodeURIComponent(env.MPESA_CALLBACK_TOKEN ?? '')}`;
 
   const res = await fetch(`${base}/mpesa/stkpush/v1/processrequest`, {
     method: 'POST',
