@@ -34,6 +34,7 @@ import {
 import { business } from './business';
 import { admin } from './admin';
 import { social } from './social';
+import { cleanupStaleLocks, layoutPublic, lockUnitStatements, releaseUnits, takenUnits } from './layout';
 
 const app = new Hono<AppEnv>();
 app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }));
@@ -50,7 +51,10 @@ async function loadReservation(env: Env, id: string, userId: string) {
       `SELECT 1 FROM payments WHERE reservation_id = ? AND status = 'pending' AND created_at > ?`,
     ).bind(id, Date.now() - 5 * 60_000).first();
     if (!recentPending) {
-      await env.DB.prepare(`UPDATE reservations SET status = 'expired' WHERE id = ? AND status = 'awaiting_payment'`).bind(id).run();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE reservations SET status = 'expired' WHERE id = ? AND status = 'awaiting_payment'`).bind(id),
+        releaseUnits(env.DB, id),
+      ]);
       row.status = 'expired';
     }
   }
@@ -197,6 +201,10 @@ app.get('/properties/:id', async (c) => {
   const overlaps = hasDates ? await overlapsFor(c.env.DB, rts.map((r) => r.id), ci!, co!) : new Map();
 
   const offer = hasDates ? await offerFor(c.env.DB, id, ci!) : null;
+  const { results: planned } = await c.env.DB.prepare(
+    `SELECT DISTINCT room_type_id FROM units WHERE property_id = ? AND kind = 'unit' AND active = 1`,
+  ).bind(id).all<{ room_type_id: string }>();
+  const plannedIds = new Set(planned.map((r) => r.room_type_id));
   const rooms = rts.map((rt) => {
     const free = hasDates ? unitsFree(rt.units, overlaps.get(rt.id) ?? [], ci!, co!) : rt.units;
     const quote = hasDates ? priceForStay(rt, ci!, co!) : null;
@@ -211,6 +219,7 @@ app.get('/properties/:id', async (c) => {
       amenities: parseJson<string[]>(rt.amenities, []),
       image_url: rt.image_url,
       available: free,
+      has_plan: plannedIds.has(rt.id),
       stay_total: quote ? quote.total - discount : null,
       original_total: quote && discount > 0 ? quote.total : null,
       nights: hasDates ? nightsBetween(ci!, co!) : null,
@@ -278,7 +287,8 @@ app.post('/reservations', requireAuth, async (c) => {
   const user = c.get('user');
   const b = await c.req.json().catch(() => null) as any;
   const ci = b?.check_in, co = b?.check_out;
-  const rooms = Number(b?.rooms ?? 1), guests = Number(b?.guests ?? 1);
+  let rooms = Number(b?.rooms ?? 1);
+  const guests = Number(b?.guests ?? 1);
   const guestName = String(b?.guest_name ?? '').trim();
   const guestPhone = normalizeKenyanPhone(b?.guest_phone ?? '');
   const requests = b?.special_requests ? String(b.special_requests).slice(0, 500) : null;
@@ -296,6 +306,25 @@ app.post('/reservations', requireAuth, async (c) => {
     `SELECT rt.*, p.status AS property_status FROM room_types rt JOIN properties p ON p.id = rt.property_id WHERE rt.id = ?`,
   ).bind(b?.room_type_id).first<any>();
   if (!rt || rt.property_status !== 'active') return fail(c, 404, 'Room not found.');
+
+  // Rooms drawn on the property's plan are booked one by one: the guest picks the exact rooms.
+  const planned = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM units WHERE room_type_id = ? AND kind = 'unit' AND active = 1`,
+  ).bind(rt.id).first<{ n: number }>();
+  const unitIds: string[] = Array.isArray(b?.unit_ids) ? [...new Set<string>(b.unit_ids.map((x: unknown) => String(x)))] : [];
+  let unitLabels: string[] = [];
+  if ((planned?.n ?? 0) > 0) {
+    if (unitIds.length < 1) return fail(c, 400, 'Choose your room on the plan.');
+    if (unitIds.length > 10) return fail(c, 400, 'Choose between 1 and 10 rooms.');
+    const { results: found } = await c.env.DB.prepare(
+      `SELECT id, label FROM units WHERE id IN (${unitIds.map(() => '?').join(',')}) AND room_type_id = ? AND kind = 'unit' AND active = 1`,
+    ).bind(...unitIds, rt.id).all<{ id: string; label: string }>();
+    if (found.length !== unitIds.length) return fail(c, 400, 'One of those rooms is not available to book. Reload the plan.');
+    unitLabels = unitIds.map((u) => found.find((f) => f.id === u)!.label);
+    rooms = unitIds.length;
+  } else if (unitIds.length) {
+    return fail(c, 400, 'This room type has no plan.');
+  }
   if (rt.capacity * rooms < guests) return fail(c, 400, `This room sleeps ${rt.capacity}. Add another room or choose a bigger type.`);
 
   const now = Date.now();
@@ -316,11 +345,11 @@ app.post('/reservations', requireAuth, async (c) => {
 
   // One atomic statement: insert only if every night still has enough free rooms.
   // SQLite serialises writes, so two buyers can never both pass this check for the last room.
-  const res = await c.env.DB.prepare(
+  const insertReservation = c.env.DB.prepare(
     `INSERT INTO reservations (id, reference, user_id, property_id, room_type_id, check_in, check_out, nights, rooms, guests,
        total, commission_rate, commission_amount, status, hold_expires_at, guest_name, guest_phone, special_requests, created_at,
-       offer_id, discount_amount)
-     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'awaiting_payment',?14,?15,?16,?17,?18,?19,?20
+       offer_id, discount_amount, unit_ids, unit_labels)
+     SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'awaiting_payment',?14,?15,?16,?17,?18,?19,?20,?21,?22
      WHERE NOT EXISTS (
        WITH RECURSIVE nights(d) AS (
          SELECT ?6 UNION ALL SELECT date(d, '+1 day') FROM nights WHERE date(d, '+1 day') < ?7
@@ -333,9 +362,27 @@ app.post('/reservations', requireAuth, async (c) => {
        ) + ?9 > (SELECT units FROM room_types WHERE id = ?5)
      )`,
   ).bind(id, newReference(), user.id, rt.property_id, rt.id, ci, co, nights, rooms, guests, total, rate, commission,
-    now + holdMs, guestName, guestPhone, requests, now, offer?.id ?? null, discountTotal).run();
+    now + holdMs, guestName, guestPhone, requests, now, offer?.id ?? null, discountTotal,
+    unitIds.length ? JSON.stringify(unitIds) : null, unitIds.length ? JSON.stringify(unitLabels) : null);
 
-  if (!res.meta.changes) return fail(c, 409, 'Sorry, those rooms were just taken. Please choose other dates or a different room.');
+  const takenMsg = 'Sorry, those rooms were just taken. Please choose other dates or a different room.';
+  if (unitIds.length) {
+    // Insert the reservation and lock each chosen room for every night in one transaction.
+    // A clash on (room, night) violates the primary key and rolls everything back.
+    try {
+      const out = await c.env.DB.batch([
+        cleanupStaleLocks(c.env.DB, rt.property_id),
+        insertReservation,
+        ...lockUnitStatements(c.env.DB, unitIds, id, ci, co),
+      ]);
+      if (!out[1].meta.changes) return fail(c, 409, takenMsg);
+    } catch {
+      return fail(c, 409, takenMsg);
+    }
+  } else {
+    const res = await insertReservation.run();
+    if (!res.meta.changes) return fail(c, 409, takenMsg);
+  }
 
   const row = await loadReservation(c.env, id, user.id);
   return c.json({ reservation: reservationJson(row) }, 201);
@@ -413,14 +460,20 @@ app.post('/reservations/:id/cancel', requireAuth, async (c) => {
   const now = Date.now();
 
   if (r.status === 'awaiting_payment') {
-    await c.env.DB.prepare(`UPDATE reservations SET status='cancelled', cancelled_at=? WHERE id=? AND status='awaiting_payment'`).bind(now, r.id).run();
+    await c.env.DB.batch([
+      c.env.DB.prepare(`UPDATE reservations SET status='cancelled', cancelled_at=? WHERE id=? AND status='awaiting_payment'`).bind(now, r.id),
+      releaseUnits(c.env.DB, r.id),
+    ]);
     return c.json({ status: 'cancelled', refund_eligible: false });
   }
   if (r.status !== 'confirmed') return fail(c, 409, 'This booking can no longer be cancelled.');
 
   const refundEligible = r.check_in >= addDays(todayNairobi(), 2);
   const next = refundEligible ? 'refund_pending' : 'cancelled';
-  await c.env.DB.prepare(`UPDATE reservations SET status=?, cancelled_at=? WHERE id=? AND status='confirmed'`).bind(next, now, r.id).run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE reservations SET status=?, cancelled_at=? WHERE id=? AND status='confirmed'`).bind(next, now, r.id),
+    releaseUnits(c.env.DB, r.id),
+  ]);
   await c.env.DB.prepare(`INSERT INTO audit_logs (actor_id, action, entity, entity_id, detail, created_at) VALUES (?,?,?,?,?,?)`)
     .bind(user.id, 'reservation.cancel', 'reservation', r.id, JSON.stringify({ refundEligible }), now).run();
   const owner = await ownerIdOf(c.env.DB, r.property_id);
@@ -495,6 +548,11 @@ async function applyPaymentResult(env: Env, cb: ReturnType<typeof parseCallback>
       const rt = await env.DB.prepare('SELECT units FROM room_types WHERE id = ?').bind(r.room_type_id).first<{ units: number }>();
       const free = unitsFree(rt?.units ?? 0, overlaps.get(r.room_type_id) ?? [], r.check_in, r.check_out);
       reservationStatus = free >= r.rooms ? 'confirmed' : 'refund_pending';
+      // Specific rooms must also still be free.
+      if (reservationStatus === 'confirmed' && r.unit_ids) {
+        const taken = await takenUnits(env.DB, r.property_id, r.check_in, r.check_out, r.id);
+        if ((JSON.parse(r.unit_ids) as string[]).some((u) => taken.has(u))) reservationStatus = 'refund_pending';
+      }
     }
   } else if (r.status === 'cancelled') {
     reservationStatus = 'refund_pending'; // paid for a booking the guest already cancelled
@@ -504,6 +562,9 @@ async function applyPaymentResult(env: Env, cb: ReturnType<typeof parseCallback>
     env.DB.prepare(`UPDATE payments SET status='success', mpesa_receipt=?, result_desc=?, updated_at=? WHERE id=? AND status='pending'`)
       .bind(cb.receipt, underpaid ? 'Amount mismatch' : cb.resultDesc, now, payment.id),
     env.DB.prepare(`UPDATE reservations SET status=?, hold_expires_at=NULL WHERE id=?`).bind(reservationStatus, r.id),
+    ...(r.unit_ids && reservationStatus === 'confirmed'
+      ? lockUnitStatements(env.DB, JSON.parse(r.unit_ids) as string[], r.id, r.check_in, r.check_out, true)
+      : r.unit_ids ? [releaseUnits(env.DB, r.id)] : []),
     env.DB.prepare(`INSERT INTO audit_logs (actor_id, action, entity, entity_id, detail, created_at) VALUES (NULL,'payment.success','payment',?,?,?)`)
       .bind(payment.id, JSON.stringify({ reservationStatus, receipt: cb.receipt }), now),
   ]);
@@ -568,6 +629,7 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
 });
 
 // ------------------------------------------------------------------ sub-apps
+app.route('/', layoutPublic);
 app.route('/business', business);
 app.route('/admin', admin);
 app.route('/', social);

@@ -1,6 +1,7 @@
 // Hotel owner dashboard API. Every route is scoped to properties the caller owns.
 import { Hono } from 'hono';
 import { AppEnv, addDays, isValidDate, newId, parseJson, todayNairobi } from './lib';
+import { bizLayout } from './layout';
 import {
   Ctx,
   RESERVATION_SELECT,
@@ -15,6 +16,7 @@ import {
 
 export const business = new Hono<AppEnv>();
 business.use('*', requireRole('business', 'admin'));
+business.route('/', bizLayout);
 
 const CATEGORIES = ['hotel', 'resort', 'lodge', 'guesthouse', 'apartment', 'boutique', 'homestay', 'bnb', 'hostel'];
 const AMENITIES = ['wifi', 'pool', 'parking', 'restaurant', 'breakfast', 'conference', 'accessible', 'pets', 'gym', 'beach'];
@@ -207,6 +209,9 @@ business.put('/rooms/:id', async (c) => {
     }
     if (r.units < peak) return fail(c, 409, `You already have up to ${peak} of these rooms booked on some nights, so you cannot go below ${peak}.`);
   }
+  // Rooms drawn on the plan decide how many rooms exist; keep that count.
+  const drawn = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM units WHERE room_type_id = ? AND kind = 'unit' AND active = 1`).bind(room.id).first<{ n: number }>();
+  if ((drawn?.n ?? 0) > 0) r.units = drawn!.n;
   await c.env.DB.prepare(
     `UPDATE room_types SET name=?, description=?, capacity=?, units=?, base_price=?, weekend_price=? WHERE id=?`,
   ).bind(r.name, r.description, r.capacity, r.units, r.base_price, r.weekend_price, room.id).run();
@@ -216,6 +221,8 @@ business.put('/rooms/:id', async (c) => {
 business.delete('/rooms/:id', async (c) => {
   const room = await ownedRoom(c, c.req.param('id') as string);
   if (!room) return fail(c, 404, 'Room not found.');
+  const drawn = await c.env.DB.prepare('SELECT 1 FROM units WHERE room_type_id = ? LIMIT 1').bind(room.id).first();
+  if (drawn) return fail(c, 409, 'Remove this room type from the plan first.');
   const any = await c.env.DB.prepare('SELECT 1 FROM reservations WHERE room_type_id = ? LIMIT 1').bind(room.id).first();
   if (any) return fail(c, 409, 'This room has booking history and cannot be deleted. Edit it instead.');
   await c.env.DB.prepare('DELETE FROM room_types WHERE id = ?').bind(room.id).run();

@@ -76,6 +76,7 @@ export function reservationJson(r: any) {
     guests: r.guests,
     total: r.total,
     discount_amount: r.discount_amount ?? 0,
+    unit_labels: r.unit_labels ? JSON.parse(r.unit_labels) : [],
     guest_name: r.guest_name,
     guest_phone: r.guest_phone,
     special_requests: r.special_requests,
