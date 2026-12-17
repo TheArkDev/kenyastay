@@ -600,7 +600,7 @@ app.post('/mpesa/callback', async (c) => {
 
 // ------------------------------------------------------------------ media (R2)
 app.get('/media/*', async (c) => {
-  const key = decodeURIComponent(c.req.path.replace(/^\/media\//, ''));
+  const key = decodeURIComponent(c.req.path.replace(/^\/+media\//, ''));
   const obj = await c.env.MEDIA.get(key);
   if (!obj) return fail(c, 404, 'Not found.');
   const headers = new Headers();
@@ -621,7 +621,7 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
 
   const key = `properties/${p.id}/${newId()}`;
   await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: type } });
-  const url = `${c.env.PUBLIC_API_URL}/media/${key}`;
+  const url = `${c.env.PUBLIC_API_URL.replace(/\/+$/, '')}/media/${key}`;
   const images = [...parseJson<string[]>(p.images, []), url];
   await c.env.DB.prepare('UPDATE properties SET images = ?, image_url = COALESCE(image_url, ?) WHERE id = ?')
     .bind(JSON.stringify(images), url, p.id).run();
