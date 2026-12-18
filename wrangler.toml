@@ -15,14 +15,31 @@ migrations_dir = "migrations"
 binding = "MEDIA"
 bucket_name = "kenyastay"
 
+# Refreshes connected calendars (Booking.com, Airbnb...) every 30 minutes.
+[triggers]
+crons = ["*/30 * * * *"]
+
+# Workers AI: natural-language search. Remove this block if you do not want it (search then uses simple rules).
+[ai]
+binding = "AI"
+
 [vars]
 # "mock" simulates M-Pesa (auto-confirms after a few seconds). Use "sandbox" or "production" for real Daraja.
 MPESA_ENV = "mock"
 COMMISSION_RATE = "0.10"
 HOLD_MINUTES = "10"
+# "on" sends refunds automatically through M-Pesa B2C when a booking becomes refund_pending.
+AUTO_REFUNDS = "off"
+# Optional: SMS sender name, and the From address for email.
+# AT_SENDER_ID = "KenyaStay"
+# EMAIL_FROM = "KenyaStay <bookings@yourdomain.co.ke>"
 # Public URL of this Worker, used to build the M-Pesa callback URL.
 PUBLIC_API_URL = "https://kenyastay.thearkdevops.workers.dev"
 
 # Secrets (set with `npx wrangler secret put NAME`, or in .dev.vars locally):
 #   JWT_SECRET, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET,
 #   MPESA_SHORTCODE, MPESA_PASSKEY, MPESA_CALLBACK_TOKEN
+#   M-Pesa payouts and refunds (B2C): MPESA_INITIATOR_NAME, MPESA_SECURITY_CREDENTIAL
+#   Push (Firebase): FCM_SERVICE_ACCOUNT  (paste the whole service account JSON)
+#   SMS (Africa's Talking): AT_USERNAME, AT_API_KEY
+#   Email (Resend): RESEND_API_KEY

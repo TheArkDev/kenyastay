@@ -90,7 +90,7 @@ business.get('/properties', async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT p.*, (SELECT MIN(base_price) FROM room_types WHERE property_id = p.id) AS min_price,
             (SELECT COUNT(*) FROM room_types WHERE property_id = p.id) AS room_count,
-            (SELECT COUNT(*) FROM reservations r WHERE r.property_id = p.id AND r.status IN ('confirmed','checked_in','checked_out')) AS booking_count
+            (SELECT COUNT(*) FROM reservations r WHERE r.property_id = p.id AND r.source = 'app' AND r.status IN ('confirmed','checked_in','checked_out')) AS booking_count
      FROM properties p WHERE p.owner_id = ? ORDER BY p.created_at DESC`,
   ).bind(c.get('user').id).all<any>();
   return c.json({ properties: results.map((p) => ({ ...propertyJson(p), room_count: p.room_count, booking_count: p.booking_count })) });
@@ -311,14 +311,14 @@ business.get('/stats', async (c) => {
   const money = await db.prepare(
     `SELECT COUNT(*) AS bookings, COALESCE(SUM(r.total),0) AS gross, COALESCE(SUM(r.commission_amount),0) AS commission
      FROM reservations r JOIN properties p ON p.id = r.property_id
-     WHERE p.owner_id = ? AND r.status IN ('confirmed','checked_in','checked_out') AND r.created_at >= ?`,
+     WHERE p.owner_id = ? AND r.status IN ('confirmed','checked_in','checked_out') AND r.source = 'app' AND r.created_at >= ?`,
   ).bind(uid, since).first<any>();
 
   // Revenue per day (Nairobi time) for the last 14 days.
   const { results: dayRows } = await db.prepare(
     `SELECT date(r.created_at / 1000 + 10800, 'unixepoch') AS d, COUNT(*) AS bookings, SUM(r.total) AS revenue
      FROM reservations r JOIN properties p ON p.id = r.property_id
-     WHERE p.owner_id = ? AND r.status IN ('confirmed','checked_in','checked_out') AND r.created_at >= ?
+     WHERE p.owner_id = ? AND r.status IN ('confirmed','checked_in','checked_out') AND r.source = 'app' AND r.created_at >= ?
      GROUP BY d`,
   ).bind(uid, Date.now() - 15 * 86400_000).all<any>();
   const byDay = new Map(dayRows.map((r) => [r.d, r]));

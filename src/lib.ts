@@ -13,6 +13,21 @@ export interface Env {
   COMMISSION_RATE: string;
   HOLD_MINUTES: string;
   PUBLIC_API_URL: string;
+  // M-Pesa B2C (refunds and owner payouts)
+  MPESA_INITIATOR_NAME?: string;
+  MPESA_SECURITY_CREDENTIAL?: string;
+  AUTO_REFUNDS?: string; // "on" sends refunds automatically
+  // Push (Firebase Cloud Messaging, HTTP v1)
+  FCM_SERVICE_ACCOUNT?: string; // the service account JSON, as one secret
+  // SMS (Africa's Talking)
+  AT_USERNAME?: string;
+  AT_API_KEY?: string;
+  AT_SENDER_ID?: string;
+  // Email (Resend)
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+  // Workers AI (natural-language search)
+  AI?: { run(model: string, input: unknown): Promise<any> };
 }
 
 export type AuthUser = { id: string; role: string };

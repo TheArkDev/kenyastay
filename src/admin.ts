@@ -19,7 +19,7 @@ admin.get('/stats', async (c) => {
   ).first<any>();
   const money = await db.prepare(
     `SELECT COUNT(*) AS bookings, COALESCE(SUM(total),0) AS gmv, COALESCE(SUM(commission_amount),0) AS commission
-     FROM reservations WHERE status IN ('confirmed','checked_in','checked_out') AND created_at >= ?`,
+     FROM reservations WHERE status IN ('confirmed','checked_in','checked_out') AND source = 'app' AND created_at >= ?`,
   ).bind(since).first<any>();
   const refunds = await db.prepare(
     `SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS amount FROM reservations WHERE status = 'refund_pending'`,
@@ -27,7 +27,7 @@ admin.get('/stats', async (c) => {
 
   const { results: dayRows } = await db.prepare(
     `SELECT date(created_at / 1000 + 10800, 'unixepoch') AS d, COUNT(*) AS bookings, SUM(total) AS gmv, SUM(commission_amount) AS commission
-     FROM reservations WHERE status IN ('confirmed','checked_in','checked_out') AND created_at >= ? GROUP BY d`,
+     FROM reservations WHERE status IN ('confirmed','checked_in','checked_out') AND source = 'app' AND created_at >= ? GROUP BY d`,
   ).bind(Date.now() - 15 * 86400_000).all<any>();
   const byDay = new Map(dayRows.map((r) => [r.d, r]));
   const daily = [];
@@ -40,7 +40,7 @@ admin.get('/stats', async (c) => {
   const { results: top } = await db.prepare(
     `SELECT p.id, p.name, p.town, COUNT(*) AS bookings, SUM(r.total) AS gmv
      FROM reservations r JOIN properties p ON p.id = r.property_id
-     WHERE r.status IN ('confirmed','checked_in','checked_out') AND r.created_at >= ?
+     WHERE r.status IN ('confirmed','checked_in','checked_out') AND r.source = 'app' AND r.created_at >= ?
      GROUP BY p.id ORDER BY gmv DESC LIMIT 5`,
   ).bind(since).all<any>();
 

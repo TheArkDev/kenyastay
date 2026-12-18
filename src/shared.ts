@@ -1,6 +1,7 @@
 // Helpers shared by the main app and the owner / admin / social sub-apps.
 import type { Context } from 'hono';
-import { AppEnv, newId, parseJson, verifyJwt } from './lib';
+import { AppEnv, Env, newId, parseJson, verifyJwt } from './lib';
+import { deliver } from './channels';
 
 export type Ctx = Context<AppEnv>;
 
@@ -104,6 +105,14 @@ export const RESERVATION_SELECT = `
 export const OFFER_PERCENT_SQL = `(SELECT MAX(o.discount_percent) FROM offers o WHERE o.property_id = p.id AND o.active = 1 AND o.valid_to >= date('now','+3 hours'))`;
 
 // ------------------------------------------------------------- notifications
+// The request's environment, so notify() can also send push, SMS and email without every caller passing it.
+let channelEnv: Env | null = null;
+let channelCtx: { waitUntil(p: Promise<unknown>): void } | null = null;
+export function setChannelEnv(env: Env, ctx: { waitUntil(p: Promise<unknown>): void } | null) {
+  channelEnv = env;
+  channelCtx = ctx;
+}
+
 export async function notify(
   db: D1Database,
   userId: string,
@@ -117,6 +126,10 @@ export async function notify(
       .prepare(`INSERT INTO notifications (id, user_id, type, title, body, data, created_at) VALUES (?,?,?,?,?,?,?)`)
       .bind(newId(), userId, type, title, body, JSON.stringify(data), Date.now())
       .run();
+    if (channelEnv) {
+      const job = deliver(channelEnv, userId, type, title, body, data);
+      try { channelCtx ? channelCtx.waitUntil(job) : void job; } catch { void job; }
+    }
   } catch (e) {
     console.error('notify failed', e); // never let a notification break the main action
   }

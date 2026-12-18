@@ -19,6 +19,8 @@ import {
   unitsFree,
 } from './lib';
 import { parseCallback, stkPush } from './mpesa';
+import { growth, bizGrowth, adminGrowth, syncDueFeeds } from './growth';
+import { startRefund } from './money';
 import {
   OFFER_PERCENT_SQL,
   RESERVATION_SELECT,
@@ -30,6 +32,7 @@ import {
   propertyJson,
   requireAuth,
   reservationJson,
+  setChannelEnv,
 } from './shared';
 import { business } from './business';
 import { admin } from './admin';
@@ -38,6 +41,13 @@ import { cleanupStaleLocks, layoutPublic, looksLikeImage, lockUnitStatements, re
 
 const app = new Hono<AppEnv>();
 app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }));
+// Lets notify() also send push, SMS and email.
+app.use('*', async (c, next) => {
+  let ctx: { waitUntil(p: Promise<unknown>): void } | null = null;
+  try { ctx = c.executionCtx; } catch { ctx = null; }
+  setChannelEnv(c.env, ctx);
+  await next();
+});
 
 // Photo links are stored with whatever PUBLIC_API_URL was set to at upload time (often localhost in dev).
 // Rewrite them to the address this request actually came in on, so phones can always load them.
@@ -228,7 +238,11 @@ app.get('/properties/:id', async (c) => {
      WHERE u.property_id = ? AND u.kind = 'unit' AND u.active = 1
      GROUP BY u.room_type_id, f.id ORDER BY f.sort`,
   ).bind(id).all<{ room_type_id: string; floor_name: string; n: number }>();
+  const { results: deltaRows } = await c.env.DB.prepare(
+    `SELECT room_type_id, MIN(price_delta) AS lo, MAX(price_delta) AS hi FROM units WHERE property_id = ? AND kind = 'unit' AND active = 1 GROUP BY room_type_id`,
+  ).bind(id).all<{ room_type_id: string; lo: number; hi: number }>();
   const rooms = rts.map((rt) => {
+    const dl = deltaRows.find((d) => d.room_type_id === rt.id);
     const free = hasDates ? unitsFree(rt.units, overlaps.get(rt.id) ?? [], ci!, co!) : rt.units;
     const quote = hasDates ? priceForStay(rt, ci!, co!) : null;
     const discount = quote && offer ? Math.round((quote.total * offer.discount_percent) / 100) : 0;
@@ -242,7 +256,8 @@ app.get('/properties/:id', async (c) => {
       amenities: parseJson<string[]>(rt.amenities, []),
       image_url: rt.image_url,
       images: parseJson<string[]>(rt.images, []),
-      price_max: Math.max(rt.base_price, rt.weekend_price ?? 0),
+      price_min: Math.max(0, rt.base_price + (dl?.lo ?? 0)),
+      price_max: Math.max(rt.base_price, rt.weekend_price ?? 0) + Math.max(0, dl?.hi ?? 0),
       floors: floorRows.filter((f) => f.room_type_id === rt.id).map((f) => ({ name: f.floor_name, rooms: f.n })),
       units_total: rt.units,
       available: free,
@@ -340,14 +355,16 @@ app.post('/reservations', requireAuth, async (c) => {
   ).bind(rt.id).first<{ n: number }>();
   const unitIds: string[] = Array.isArray(b?.unit_ids) ? [...new Set<string>(b.unit_ids.map((x: unknown) => String(x)))] : [];
   let unitLabels: string[] = [];
+  let unitDeltas: number[] = [];
   if ((planned?.n ?? 0) > 0) {
     if (unitIds.length < 1) return fail(c, 400, 'Choose your room on the plan.');
     if (unitIds.length > 10) return fail(c, 400, 'Choose between 1 and 10 rooms.');
     const { results: found } = await c.env.DB.prepare(
-      `SELECT id, label FROM units WHERE id IN (${unitIds.map(() => '?').join(',')}) AND room_type_id = ? AND kind = 'unit' AND active = 1`,
-    ).bind(...unitIds, rt.id).all<{ id: string; label: string }>();
+      `SELECT id, label, price_delta FROM units WHERE id IN (${unitIds.map(() => '?').join(',')}) AND room_type_id = ? AND kind = 'unit' AND active = 1`,
+    ).bind(...unitIds, rt.id).all<{ id: string; label: string; price_delta: number }>();
     if (found.length !== unitIds.length) return fail(c, 400, 'One of those rooms is not available to book. Reload the plan.');
     unitLabels = unitIds.map((u) => found.find((f) => f.id === u)!.label);
+    unitDeltas = unitIds.map((u) => found.find((f) => f.id === u)!.price_delta ?? 0);
     rooms = unitIds.length;
   } else if (unitIds.length) {
     return fail(c, 400, 'This room type has no plan.');
@@ -362,9 +379,11 @@ app.post('/reservations', requireAuth, async (c) => {
 
   const { total: perRoomGross } = priceForStay(rt, ci, co);
   const offer = await offerFor(c.env.DB, rt.property_id, ci);
-  const discountPerRoom = offer ? Math.round((perRoomGross * offer.discount_percent) / 100) : 0;
-  const total = (perRoomGross - discountPerRoom) * rooms;
-  const discountTotal = discountPerRoom * rooms;
+  // Each room costs the room-type price plus its own adjustment (for example +500 a night for a sea view).
+  const grossPerRoom = unitIds.length ? unitDeltas.map((d) => Math.max(0, perRoomGross + d * nights)) : Array<number>(rooms).fill(perRoomGross);
+  const discounts = grossPerRoom.map((g) => (offer ? Math.round((g * offer.discount_percent) / 100) : 0));
+  const total = grossPerRoom.reduce((a, g, i) => a + g - discounts[i], 0);
+  const discountTotal = discounts.reduce((a, b) => a + b, 0);
   const rate = Number(c.env.COMMISSION_RATE) || 0.1;
   const commission = Math.round(total * rate);
   const holdMs = (Number(c.env.HOLD_MINUTES) || 10) * 60_000;
@@ -508,6 +527,7 @@ app.post('/reservations/:id/cancel', requireAuth, async (c) => {
     await notify(c.env.DB, owner, 'booking_cancelled', 'Booking cancelled',
       `${r.guest_name} cancelled ${r.reference} (${r.check_in} to ${r.check_out}).`, { reservation_id: r.id });
   }
+  if (refundEligible && c.env.AUTO_REFUNDS === 'on') await startRefund(c.env, r.id, null).catch((e) => console.error('auto refund failed', e));
   return c.json({
     status: next,
     refund_eligible: refundEligible,
@@ -609,6 +629,7 @@ async function applyPaymentResult(env: Env, cb: ReturnType<typeof parseCallback>
     } else if (reservationStatus === 'refund_pending') {
       await notify(env.DB, r.user_id, 'refund_pending', 'Refund on its way',
         `We could not hold your room for ${r.reference}, so your payment will be refunded to your M-Pesa number.`, { reservation_id: r.id });
+      if (env.AUTO_REFUNDS === 'on') await startRefund(env, r.id, null).catch((e) => console.error('auto refund failed', e));
     }
   }
 }
@@ -658,6 +679,9 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
 
 // ------------------------------------------------------------------ sub-apps
 app.route('/', layoutPublic);
+app.route('/business', bizGrowth);
+app.route('/admin', adminGrowth);
+app.route('/', growth);
 app.route('/business', business);
 app.route('/admin', admin);
 app.route('/', social);
@@ -668,4 +692,11 @@ app.onError((err, c) => {
   return fail(c, 500, 'Something went wrong on our side. Please try again.');
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  // Runs on the schedule in wrangler.toml: refreshes connected calendars (Booking.com, Airbnb, ...).
+  async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
+    setChannelEnv(env, ctx);
+    ctx.waitUntil(syncDueFeeds(env));
+  },
+};
