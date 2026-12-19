@@ -114,7 +114,7 @@ admin.get('/reservations', async (c) => {
 admin.get('/payments', async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT py.id, py.amount, py.status, py.phone, py.mpesa_receipt, py.result_desc, py.created_at,
-            r.reference, p.name AS property_name
+            r.reference, r.guest_name, p.name AS property_name
      FROM payments py JOIN reservations r ON r.id = py.reservation_id JOIN properties p ON p.id = r.property_id
      ORDER BY py.created_at DESC LIMIT 200`,
   ).all<any>();

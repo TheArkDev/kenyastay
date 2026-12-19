@@ -1,6 +1,7 @@
 // Role applications (property owners), role-aware account info, and destination photos.
 import { Hono } from 'hono';
 import { AppEnv, hashPassword, newId, normalizeKenyanPhone, safeEqual, signJwt } from './lib';
+import { KIND_LABEL, docsFor } from './documents';
 import { emailEnabled, sendEmail, sendSms, smsEnabled } from './channels';
 import { Ctx, audit, fail, notify, notifyAdmins, requireAuth, requireRole } from './shared';
 import { looksLikeImage } from './layout';
@@ -57,7 +58,7 @@ roles.post('/account/apply-business', requireAuth, async (c) => {
 
 roles.get('/account/application', requireAuth, async (c) => {
   const app = await c.env.DB.prepare('SELECT * FROM applications WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(c.get('user').id).first<any>();
-  return c.json({ application: app ?? null });
+  return c.json({ application: app ?? null, ...(app ? await docsFor(c.env.DB, 'application', app.id) : {}) });
 });
 
 // The old one-tap upgrade is gone: access is now granted by an admin.
@@ -79,6 +80,7 @@ adminRoles.get('/applications', async (c) => {
      ORDER BY (a.status = 'pending') DESC, a.created_at DESC LIMIT 100`,
   );
   const { results } = await (where ? stmt.bind(status) : stmt).all<any>();
+  for (const a of results) Object.assign(a, await docsFor(c.env.DB, 'application', a.id));
   return c.json({ applications: results });
 });
 
@@ -90,6 +92,10 @@ adminRoles.post('/applications/:id/review', async (c) => {
   if (!a) return fail(c, 404, 'Application not found.');
   if (a.status !== 'pending') return fail(c, 409, 'This application was already reviewed.');
   if (!approve && !reason) return fail(c, 400, 'Say why it was not approved, so the applicant knows what to fix.');
+  if (approve) {
+    const { missing } = await docsFor(c.env.DB, 'application', a.id);
+    if (missing.length) return fail(c, 400, `Documents missing: ${missing.map((k) => KIND_LABEL[k]).join(', ')}. Ask the applicant to upload them first.`);
+  }
   const actor = c.get('user').id;
   const stmts = [
     c.env.DB.prepare(`UPDATE applications SET status = ?, reason = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'`)

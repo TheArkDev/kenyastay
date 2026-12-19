@@ -5,6 +5,7 @@ import { AppEnv, Env, addDays, isValidDate, newId, newReference, nightsBetween, 
 import { Ctx, OFFER_PERCENT_SQL, fail, notify, notifyAdmins, optionalUserId, propertyJson, requireAuth, requireRole, audit } from './shared';
 import { applyDisbursementResult, owedTo, parseB2cResult, startPayout, startRefund } from './money';
 import { lockUnitStatements } from './layout';
+import { KIND_LABEL, docsFor } from './documents';
 
 export const growth = new Hono<AppEnv>();
 export const bizGrowth = new Hono<AppEnv>();
@@ -513,6 +514,7 @@ growth.post('/companies', requireAuth, async (c) => {
 
 growth.get('/companies/mine', requireAuth, async (c) => {
   const { results } = await c.env.DB.prepare('SELECT id, name, kra_pin, billing_email, phone, status FROM companies WHERE user_id = ? ORDER BY created_at DESC').bind(c.get('user').id).all<any>();
+  for (const co of results) Object.assign(co, await docsFor(c.env.DB, 'company', co.id));
   return c.json({ companies: results });
 });
 
@@ -625,6 +627,7 @@ adminGrowth.get('/companies', async (c) => {
   const where = ['pending', 'approved', 'rejected'].includes(status ?? '') ? 'WHERE co.status = ?' : '';
   const stmt = c.env.DB.prepare(`SELECT co.*, u.full_name AS owner, u.email FROM companies co JOIN users u ON u.id = co.user_id ${where} ORDER BY (co.status='pending') DESC, co.created_at DESC LIMIT 100`);
   const { results } = await (where ? stmt.bind(status) : stmt).all<any>();
+  for (const co of results) Object.assign(co, await docsFor(c.env.DB, 'company', co.id));
   return c.json({ companies: results });
 });
 
@@ -633,6 +636,10 @@ adminGrowth.post('/companies/:id/review', async (c) => {
   const approve = b?.approve === true;
   const co = await c.env.DB.prepare('SELECT id, user_id, name FROM companies WHERE id = ?').bind(c.req.param('id')).first<any>();
   if (!co) return fail(c, 404, 'Company not found.');
+  if (approve) {
+    const { missing } = await docsFor(c.env.DB, 'company', co.id);
+    if (missing.length) return fail(c, 400, `Documents missing: ${missing.map((k) => KIND_LABEL[k]).join(', ')}. Ask the company to upload them first.`);
+  }
   await c.env.DB.prepare('UPDATE companies SET status = ? WHERE id = ?').bind(approve ? 'approved' : 'rejected', co.id).run();
   await audit(c.env.DB, c.get('user').id, approve ? 'company.approve' : 'company.reject', 'company', co.id, {}).run();
   await notify(c.env.DB, co.user_id, 'company_review', approve ? 'Company approved' : 'Company not approved',

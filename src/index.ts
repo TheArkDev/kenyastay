@@ -20,6 +20,7 @@ import {
 } from './lib';
 import { parseCallback, stkPush } from './mpesa';
 import { growth, bizGrowth, adminGrowth, syncDueFeeds } from './growth';
+import { adminDocuments, documents } from './documents';
 import { roles, adminRoles, accountInfo } from './roles';
 import { startRefund } from './money';
 import {
@@ -655,6 +656,7 @@ app.post('/mpesa/callback', async (c) => {
 // ------------------------------------------------------------------ media (R2)
 app.get('/media/*', async (c) => {
   const key = decodeURIComponent(c.req.path.replace(/^\/+media\//, ''));
+  if (key.startsWith('private/')) return fail(c, 404, 'Not found.'); // verification documents are never public
   const obj = await c.env.MEDIA.get(key);
   if (!obj) return fail(c, 404, 'Not found.');
   const headers = new Headers();
@@ -688,6 +690,8 @@ app.route('/', layoutPublic);
 app.route('/business', bizGrowth);
 app.route('/admin', adminGrowth);
 app.route('/admin', adminRoles);
+app.route('/admin', adminDocuments);
+app.route('/', documents);
 app.route('/', roles);
 app.route('/', growth);
 app.route('/business', business);
