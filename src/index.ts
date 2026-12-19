@@ -20,6 +20,7 @@ import {
 } from './lib';
 import { parseCallback, stkPush } from './mpesa';
 import { growth, bizGrowth, adminGrowth, syncDueFeeds } from './growth';
+import { roles, adminRoles, accountInfo } from './roles';
 import { startRefund } from './money';
 import {
   OFFER_PERCENT_SQL,
@@ -139,20 +140,24 @@ app.post('/auth/login', async (c) => {
   const { hash } = await hashPassword(password, user.salt);
   if (!safeEqual(hash, user.password_hash)) return invalid();
   const token = await signJwt({ sub: user.id, role: user.role }, c.env.JWT_SECRET);
-  return c.json({ token, user: { id: user.id, email: user.email, full_name: user.full_name, phone: user.phone, role: user.role } });
+  return c.json({ token, user: { id: user.id, email: user.email, full_name: user.full_name, phone: user.phone, role: user.role, ...(await accountInfo(c.env.DB, user)) } });
 });
 
 app.get('/me', requireAuth, async (c) => {
   const u = await c.env.DB.prepare('SELECT id, email, full_name, phone, role FROM users WHERE id = ?').bind(c.get('user').id).first();
   if (!u) return fail(c, 404, 'Account not found.');
-  return c.json({ user: u });
+  return c.json({ user: { ...(u as any), ...(await accountInfo(c.env.DB, u as any)) } });
 });
 
 // ------------------------------------------------------------------ discovery
 app.get('/destinations', async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT county, COUNT(*) AS properties, MIN((SELECT MIN(base_price) FROM room_types WHERE property_id = p.id)) AS from_price
-     FROM properties p WHERE status = 'active' GROUP BY county ORDER BY properties DESC`,
+    `SELECT p.county, COUNT(*) AS properties, MIN((SELECT MIN(base_price) FROM room_types WHERE property_id = p.id)) AS from_price,
+            COALESCE(d.image_url, (SELECT image_url FROM properties q WHERE q.county = p.county AND q.status = 'active' AND q.image_url IS NOT NULL
+                                   ORDER BY q.featured DESC, q.rating_avg DESC LIMIT 1)) AS image_url,
+            d.caption AS caption
+     FROM properties p LEFT JOIN destination_images d ON d.county = p.county
+     WHERE p.status = 'active' GROUP BY p.county ORDER BY properties DESC`,
   ).all();
   return c.json({ destinations: results });
 });
@@ -542,7 +547,8 @@ app.post('/reservations/:id/review', requireAuth, async (c) => {
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(c, 400, 'Choose a rating from 1 to 5.');
   const r = await loadReservation(c.env, c.req.param('id') as string, user.id);
   if (!r) return fail(c, 404, 'Booking not found.');
-  const stayed = ['confirmed', 'checked_in', 'checked_out'].includes(r.status) && r.check_out <= todayNairobi();
+  // A stay counts once the owner has checked the guest out, or the check-out date has passed.
+  const stayed = r.status === 'checked_out' || (['confirmed', 'checked_in'].includes(r.status) && r.check_out <= todayNairobi());
   if (!stayed) return fail(c, 403, 'You can review a property after your stay.');
   if (r.reviewed) return fail(c, 409, 'You already reviewed this stay.');
 
@@ -681,6 +687,8 @@ app.put('/properties/:id/images', requireAuth, async (c) => {
 app.route('/', layoutPublic);
 app.route('/business', bizGrowth);
 app.route('/admin', adminGrowth);
+app.route('/admin', adminRoles);
+app.route('/', roles);
 app.route('/', growth);
 app.route('/business', business);
 app.route('/admin', admin);

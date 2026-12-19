@@ -110,7 +110,7 @@ export async function sendEmail(env: Env, to: string, subject: string, text: str
 /** Notification types that deserve an SMS or email (money and booking changes), not every chat message. */
 const IMPORTANT = new Set([
   'booking_confirmed', 'new_booking', 'booking_cancelled', 'refund_pending', 'refunded',
-  'payout', 'quote_new', 'quote_ready', 'quote_accepted', 'property_approved',
+  'payout', 'application_review', 'company_review', 'quote_new', 'quote_ready', 'quote_accepted', 'property_approved',
 ]);
 
 export async function deliver(env: Env, userId: string, type: string, title: string, body: string, data: Record<string, unknown>) {

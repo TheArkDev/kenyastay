@@ -71,6 +71,7 @@ export async function loadLayout(db: D1Database, propertyId: string, dates?: { c
     cells: units.filter((u) => u.floor_id === f.id).map((u) => ({
       id: u.id,
       kind: u.kind,
+      style: u.kind === 'mark' ? (u.style ?? 'label') : null,
       label: u.label,
       col: u.gx,
       row: u.gy,
@@ -113,7 +114,7 @@ bizLayout.get('/properties/:id/layout', async (c) => {
   return c.json({ floors: await loadLayout(c.env.DB, p.id), room_types: rts });
 });
 
-type CellIn = { price_delta: number; description: string | null; id?: string; kind: 'unit' | 'mark'; label: string; col: number; row: number; w: number; h: number; room_type_id: string | null };
+type CellIn = { style: string | null; price_delta: number; description: string | null; id?: string; kind: 'unit' | 'mark'; label: string; col: number; row: number; w: number; h: number; room_type_id: string | null };
 type FloorIn = { id?: string; name: string; cols: number; rows: number; cells: CellIn[] };
 
 bizLayout.put('/properties/:id/layout', async (c) => {
@@ -169,10 +170,11 @@ bizLayout.put('/properties/:id/layout', async (c) => {
         if (seenUnitIds.has(x.id)) return fail(c, 400, 'Duplicate room in the plan.');
         seenUnitIds.add(x.id);
       }
+      const style = kind === 'mark' ? (['gate', 'space'].includes(x?.style) ? String(x.style) : 'label') : null;
       const description = x?.description ? String(x.description).trim().slice(0, 300) || null : null;
       const delta = kind === 'unit' ? Math.round(Number(x?.price_delta ?? 0)) : 0;
       if (!Number.isFinite(delta) || Math.abs(delta) > 100000) return fail(c, 400, `"${label}": the price change must be between -100,000 and 100,000 KSh.`);
-      cells.push({ id: x.id, kind, label, col, row, w, h, room_type_id: rt, description, price_delta: delta });
+      cells.push({ style, id: x.id, kind, label, col, row, w, h, room_type_id: rt, description, price_delta: delta });
       total++;
     }
     floors.push({ id: f.id, name, cols, rows, cells });
@@ -222,16 +224,16 @@ bizLayout.put('/properties/:id/layout', async (c) => {
       ).bind(f.id, p.id, f.name, i, f.cols, f.rows),
     );
     for (const x of f.cells) {
-      unitRows.push([x.id ?? newId(), p.id, f.id, x.room_type_id, x.kind, x.label, x.col, x.row, x.w, x.h, x.description, x.price_delta]);
+      unitRows.push([x.id ?? newId(), p.id, f.id, x.room_type_id, x.kind, x.label, x.col, x.row, x.w, x.h, x.description, x.price_delta, x.style]);
     }
   });
-  for (const part of chunk(unitRows, 8)) {
+  for (const part of chunk(unitRows, 7)) {
     stmts.push(
       db.prepare(
-        `INSERT INTO units (id, property_id, floor_id, room_type_id, kind, label, gx, gy, gw, gh, description, price_delta) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}
+        `INSERT INTO units (id, property_id, floor_id, room_type_id, kind, label, gx, gy, gw, gh, description, price_delta, style) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}
          ON CONFLICT(id) DO UPDATE SET floor_id = excluded.floor_id, room_type_id = excluded.room_type_id, kind = excluded.kind,
            label = excluded.label, gx = excluded.gx, gy = excluded.gy, gw = excluded.gw, gh = excluded.gh,
-           description = excluded.description, price_delta = excluded.price_delta`,
+           description = excluded.description, price_delta = excluded.price_delta, style = excluded.style`,
       ).bind(...part.flat()),
     );
   }

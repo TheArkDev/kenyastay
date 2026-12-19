@@ -52,6 +52,8 @@ admin.get('/stats', async (c) => {
     },
     last_30_days: { bookings: money?.bookings ?? 0, gmv: money?.gmv ?? 0, commission: money?.commission ?? 0 },
     refunds_pending: { count: refunds?.n ?? 0, amount: refunds?.amount ?? 0 },
+    pending_applications: (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM applications WHERE status = 'pending'`).first<{ n: number }>())?.n ?? 0,
+    pending_companies: (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM companies WHERE status = 'pending'`).first<{ n: number }>())?.n ?? 0,
     daily,
     top_properties: top,
   });
