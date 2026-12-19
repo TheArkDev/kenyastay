@@ -1,6 +1,7 @@
 // Role applications (property owners), role-aware account info, and destination photos.
 import { Hono } from 'hono';
-import { AppEnv, newId, normalizeKenyanPhone, signJwt } from './lib';
+import { AppEnv, hashPassword, newId, normalizeKenyanPhone, safeEqual, signJwt } from './lib';
+import { emailEnabled, sendEmail, sendSms, smsEnabled } from './channels';
 import { Ctx, audit, fail, notify, notifyAdmins, requireAuth, requireRole } from './shared';
 import { looksLikeImage } from './layout';
 
@@ -137,4 +138,84 @@ adminRoles.put('/destinations/:county/image', async (c) => {
 adminRoles.delete('/destinations/:county/image', async (c) => {
   await c.env.DB.prepare('DELETE FROM destination_images WHERE county = ?').bind(decodeURIComponent(c.req.param('county')!).trim()).run();
   return c.json({ ok: true });
+});
+
+// --------------------------------------------------------------- passwords
+async function codeHash(code: string, userId: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${code}:${userId}`));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Step 1 of "forgot password": email a 6-digit code (and SMS it when the person has a phone on file). */
+roles.post('/auth/forgot', async (c) => {
+  const b = (await c.req.json().catch(() => null)) as any;
+  const email = String(b?.email ?? '').trim().toLowerCase();
+  // The same answer is given whether or not the account exists, so this cannot be used to find accounts.
+  const generic = { ok: true, message: 'If that email has an account, we sent a 6-digit code. It works for 15 minutes.' };
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json(generic);
+  const u = await c.env.DB.prepare('SELECT id, phone, email FROM users WHERE email = ?').bind(email).first<any>();
+  if (!u) return c.json(generic);
+  const recent = await c.env.DB.prepare('SELECT created_at FROM password_resets WHERE user_id = ?').bind(u.id).first<any>();
+  if (recent && Date.now() - recent.created_at < 60_000) return c.json(generic);
+  const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+  await c.env.DB.prepare(
+    `INSERT INTO password_resets (user_id, code_hash, expires_at, attempts, created_at) VALUES (?,?,?,0,?)
+     ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = 0, created_at = excluded.created_at`,
+  ).bind(u.id, await codeHash(code, u.id), Date.now() + 15 * 60_000, Date.now()).run();
+  const text = `Your KenyaStay password reset code is ${code}. It works for 15 minutes. If you did not ask for it, ignore this message.`;
+  const jobs: Promise<unknown>[] = [];
+  if (emailEnabled(c.env)) jobs.push(sendEmail(c.env, u.email, 'Your password reset code', text));
+  if (u.phone && smsEnabled(c.env)) jobs.push(sendSms(c.env, u.phone, text));
+  await Promise.allSettled(jobs);
+  // In local mock mode there is no email or SMS, so the code is returned to make testing possible. Never in production.
+  return c.json(c.env.MPESA_ENV === 'mock' ? { ...generic, dev_code: code } : generic);
+});
+
+/** Step 2: the code plus a new password. */
+roles.post('/auth/reset', async (c) => {
+  const b = (await c.req.json().catch(() => null)) as any;
+  const email = String(b?.email ?? '').trim().toLowerCase();
+  const code = String(b?.code ?? '').trim();
+  const password = String(b?.password ?? '');
+  if (password.length < 8) return fail(c, 400, 'Password must be at least 8 characters.');
+  const bad = () => fail(c, 400, 'That code is wrong or has expired. Ask for a new one.');
+  const u = await c.env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<any>();
+  if (!u || !/^\d{6}$/.test(code)) return bad();
+  const r = await c.env.DB.prepare('SELECT code_hash, expires_at, attempts FROM password_resets WHERE user_id = ?').bind(u.id).first<any>();
+  if (!r || r.expires_at < Date.now() || r.attempts >= 5) return bad();
+  if (!safeEqual(await codeHash(code, u.id), r.code_hash)) {
+    await c.env.DB.prepare('UPDATE password_resets SET attempts = attempts + 1 WHERE user_id = ?').bind(u.id).run();
+    return bad();
+  }
+  const { hash, salt } = await hashPassword(password);
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').bind(hash, salt, u.id),
+    c.env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(u.id),
+  ]);
+  return c.json({ ok: true });
+});
+
+/** Change the password while signed in. */
+roles.post('/account/change-password', requireAuth, async (c) => {
+  const b = (await c.req.json().catch(() => null)) as any;
+  const next = String(b?.new_password ?? '');
+  if (next.length < 8) return fail(c, 400, 'The new password must be at least 8 characters.');
+  const u = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(c.get('user').id).first<any>();
+  if (!u) return fail(c, 404, 'Account not found.');
+  const { hash: cur } = await hashPassword(String(b?.current_password ?? ''), u.salt);
+  if (!safeEqual(cur, u.password_hash)) return fail(c, 400, 'Your current password is not right.');
+  const { hash, salt } = await hashPassword(next);
+  await c.env.DB.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').bind(hash, salt, c.get('user').id).run();
+  return c.json({ ok: true });
+});
+
+/** Update name and phone. */
+roles.put('/account/profile', requireAuth, async (c) => {
+  const b = (await c.req.json().catch(() => null)) as any;
+  const name = String(b?.full_name ?? '').trim();
+  const phone = b?.phone ? normalizeKenyanPhone(String(b.phone)) : null;
+  if (name.length < 2 || name.length > 80) return fail(c, 400, 'Enter your full name.');
+  if (b?.phone && !phone) return fail(c, 400, 'Enter a valid Kenyan phone number.');
+  await c.env.DB.prepare('UPDATE users SET full_name = ?, phone = ? WHERE id = ?').bind(name, phone, c.get('user').id).run();
+  return c.json({ ok: true, full_name: name, phone });
 });
